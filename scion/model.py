@@ -19,6 +19,7 @@ SOURCES_LIST = ".scion.sources.list"
 GRAFTED_LIST = ".scion.grafted.list"
 PROJECTIONS = ".scion.projections"
 MIRRORS = ".scion.mirrors"
+IGNORED_GRAFTED = ".scion.ignored.grafted"
 
 _WHITESPACE = re.compile(r"[ \t\n]+")
 
@@ -141,6 +142,53 @@ def numbered_lines(path: Path) -> list[tuple[int, list[str]]]:
         raise ScionError(f"fichier illisible : {path} ({exc.strerror})") from exc
     return [(number, f) for number, f in
             ((number, fields(line)) for number, line in enumerate(text.splitlines(), 1)) if f]
+
+
+_JOKERS = frozenset("*?[")
+
+
+def has_joker(segment: str) -> bool:
+    return any(char in _JOKERS for char in segment)
+
+
+def _ignored_grafted_fault(line: list[str]) -> str | None:
+    if len(line) > 1:
+        return "un seul chemin par ligne"
+    text = line[0]
+    if text.startswith("/"):
+        return "chemin absolu refusé, le chemin est relatif à scion/"
+    segments = text.split("/")
+    if "" in segments:
+        return "segment vide refusé"
+    if any(segment in (".", "..") for segment in segments):
+        return "segment « . » ou « .. » refusé"
+    if any("**" in segment for segment in segments):
+        return "« ** » refusé"
+    if ".scion" in segments:
+        return "segment « .scion » refusé"
+    if any(has_joker(segment) for segment in segments[:-1]):
+        return "joker refusé hors du dernier segment"
+    return None
+
+
+def read_ignored_grafted(path: Path) -> list[tuple[int, str]]:
+    """The lines of a scion's ``.scion.ignored.grafted``, as ``(number, path)``.
+
+    One path per line, relative to the scion's ``scion/``, jokers ``*``, ``?``
+    and ``[...]`` in its last segment only. Unlike the historical files, a
+    refused line is an error; every error of the file is reported at once.
+    """
+    lines: list[tuple[int, str]] = []
+    errors: list[str] = []
+    for number, line in numbered_lines(path):
+        fault = _ignored_grafted_fault(line)
+        if fault:
+            errors.append(f"{path}:{number} : « {' '.join(line)} » : {fault}")
+        else:
+            lines.append((number, line[0]))
+    if errors:
+        raise ScionError("\n".join(errors))
+    return lines
 
 
 def read_ramifications(path: Path) -> list[ScionRef]:

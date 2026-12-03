@@ -27,7 +27,9 @@ même s'il correspond à une règle ; un fichier nouveau, non suivi et non ignor
 l'est aussi. Un scion hors git suit les mêmes règles : ses propres fichiers
 `.gitignore` et `core.excludesFile`, lus au travers d'un dépôt vide temporaire,
 sans rien écrire dans la source. Un scion dont le dépôt contient le rootstock
-lui-même n'est pas filtré. `-v` liste les chemins exclus.
+lui-même n'est pas filtré. `-v` liste les chemins exclus. Un scion peut
+déclarer des fichiers ignorés à greffer quand même : voir « Fichiers ignorés
+greffés (0.6.4.0) ».
 
 Python ≥ 3.10, bibliothèque standard uniquement. Linux et macOS.
 
@@ -324,6 +326,45 @@ données). Pour chacun, dans `depots/.mirrors/<hôte>/<chemin>` :
 - La greffe ne lit jamais `.scion.mirrors` pour choisir une URL ; quand le
   clonage d'un miroir ou sa version échoue, le message suggère
   `scion mirror-sync`.
+
+## Fichiers ignorés greffés (0.6.4.0)
+
+Un fichier propre à un poste (réglages locaux, chemins d'outils) vit dans le
+clone d'un scion, ignoré par git pour ne pas être commité, et doit pourtant
+paraître dans le trunk. Le scion le déclare dans
+`scion/.scion/.scion.ignored.grafted`, versionné avec lui :
+
+```
+# .scion.ignored.grafted : un chemin par ligne, relatif à scion/
+config/poste.json
+config/*.local.json
+```
+
+- Un chemin par ligne, relatif au `scion/` du scion qui porte le fichier ; `#`
+  ouvre un commentaire. Jokers `*`, `?` et `[…]` dans le **dernier segment
+  seulement** (`*` ne traverse pas `/`, casse respectée).
+- Refusés : chemin absolu, segment vide, `.`, `..`, `**`, segment `.scion`, joker
+  hors du dernier segment, plusieurs chemins sur une ligne. Une ligne refusée
+  est une erreur, toutes sont signalées (`<fichier>:<ligne>`) : `graft` rétablit
+  le trunk, `graft --scion` ne change rien.
+- Une ligne désigne des fichiers et des liens, jamais un répertoire : une ligne
+  qui ne couvre qu'un répertoire ne greffe rien (`-v`). Un fichier déclaré dans
+  un répertoire ignoré en entier est greffé seul, avec les répertoires qui y
+  mènent ; le reste du répertoire reste hors du trunk.
+- Portée : le scion qui porte le fichier, seul. Une clé projetée n'est pas
+  concernée (sa liste vient de git). Un scion hors git suit la même règle, avec
+  ses propres règles d'exclusion.
+- Un chemin déclaré sans fichier n'est pas une erreur. Un fichier déclaré mais
+  suivi, ou non suivi et non ignoré, est greffé comme avant. Un fichier déclaré
+  créé après la greffe est lié par la greffe suivante (`graft` ou
+  `graft --scion`), comme tout fichier nouveau.
+- Deux scions qui greffent le même chemin déclaré sont en conflit, comme pour
+  tout fichier ; un même fichier ignoré **non déclaré** reste exclu sans conflit.
+- `graft-remove --purge` refuse un clone qui contient un fichier ignoré déclaré :
+  il n'existe nulle part ailleurs.
+- `-v` liste les fichiers greffés sur déclaration ; leur nombre est affiché.
+
+Sans ce fichier, la greffe est celle de 0.6.3.4.
 
 ## Utilisation
 
