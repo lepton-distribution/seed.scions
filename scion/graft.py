@@ -693,7 +693,7 @@ def _covered(relative: Path, ignored: set[Path]) -> bool:
     return relative in ignored or any(parent in ignored for parent in relative.parents)
 
 
-def _released(entry: GraftedEntry, stem: Path, ignored: set[Path]) -> set[Path]:
+def _released(stem: Path, ignored: set[Path]) -> set[Path]:
     """The ignored files the scion declares in ``.scion/.scion.ignored.grafted``.
 
     Files and links only, found on the disk: a line naming a directory grafts
@@ -733,7 +733,7 @@ def _released(entry: GraftedEntry, stem: Path, ignored: set[Path]) -> set[Path]:
 def _filtered(rootstock: Rootstock, entry: GraftedEntry, stem: Path) -> tuple[set[Path], set[Path]]:
     """``(ignored, released)`` of a scion: what git ignores, and what it grafts all the same."""
     ignored = _git_ignored(rootstock, stem)
-    released = _released(entry, stem, ignored)
+    released = _released(stem, ignored)
     for relative in sorted(ignored - released):
         log.debug("exclu (ignoré par git) : %s %s", entry.ref.key, relative)
     for relative in sorted(released):
@@ -1330,6 +1330,7 @@ def _prune(rootstock: Rootstock, candidates, providers, projected=frozenset(),
     projected_dirs = [tables[entry.ref.key].dirs for entry in providers
                       if entry.ref.key in projected and entry.ref.key in tables]
     patterns = _tolerated_patterns(rootstock)
+    filters: dict[Path, tuple[set[Path], set[Path]] | None] = {}
     every: set[Path] = set()
     for directory in candidates:
         while directory != trunk and trunk in directory.parents:
@@ -1337,7 +1338,7 @@ def _prune(rootstock: Rootstock, candidates, providers, projected=frozenset(),
             directory = directory.parent
     for directory in sorted(every, key=lambda p: len(p.parts), reverse=True):
         relative = directory.relative_to(trunk)
-        if any((stem / relative).is_dir() for stem in stems):
+        if any(_grafts_directory(rootstock, stem, relative, filters) for stem in stems):
             continue
         if any(str(relative) in dirs for dirs in projected_dirs):
             continue
@@ -1346,6 +1347,30 @@ def _prune(rootstock: Rootstock, candidates, providers, projected=frozenset(),
             directory.rmdir()
         except OSError:
             pass
+
+
+def _grafts_directory(rootstock: Rootstock, stem: Path, relative: Path, filters) -> bool:
+    """Whether the scion ``stem`` grafts the directory ``relative`` -- even empty.
+
+    A scion without a declaration grafts every directory of its ``scion/``,
+    as before. With one, a directory git ignores counts only while it leads
+    to a released file. ``filters`` caches ``(ignored, released)`` per scion;
+    a declaration in error keeps the former answer.
+    """
+    if not (stem / relative).is_dir():
+        return False
+    if not (stem / HIDDEN_DIR / IGNORED_GRAFTED).is_file():
+        return True
+    if stem not in filters:
+        try:
+            ignored = _git_ignored(rootstock, stem)
+            filters[stem] = (ignored, _released(stem, ignored))
+        except ScionError:
+            filters[stem] = None
+    found = filters[stem]
+    if found is None or not _covered(relative, found[0]):
+        return True
+    return any(relative in path.parents for path in found[1])
 
 
 def graft_scions(rootstock: Rootstock, keys: list[str], force: bool = False) -> int:
@@ -1459,7 +1484,7 @@ def _purgeable_clone(rootstock: Rootstock, entry: GraftedEntry, entries) -> Path
         raise ScionError(f"{clone} contient des commits absents de l'amont ; --purge refusé")
     stem = _stem(rootstock, entry)
     if stem.is_dir():
-        released = _released(entry, stem, _git_ignored(rootstock, stem))
+        released = _released(stem, _git_ignored(rootstock, stem))
         if released:
             names = ", ".join(str((stem / relative).relative_to(clone))
                               for relative in sorted(released))

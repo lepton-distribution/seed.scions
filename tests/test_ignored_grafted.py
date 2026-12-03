@@ -66,6 +66,17 @@ class TestWithoutDeclaration(DeclaredCase):
         self.assertFalse(self.present("tools/cfg"))
         self.assertEqual(self.real_paths(), oracle())
 
+    def test_empty_directory_of_the_clone_still_kept_by_graft_scion(self):
+        """As before 0.6.4.0: without a declaration, _prune is unchanged."""
+        (self.beta / "scion/tools/vide").mkdir()
+        (self.beta / "scion/tools/vide/run.log").write_text("log\n")
+        self.graft()
+        (self.beta / "scion/tools/vide/run.log").unlink()
+        self.exclude(self.beta, "run.log")
+        code, _, err = run("graft", "--scion", "beta@tools::bin", cwd=self.rootstock)
+        self.assertEqual(code, 0, err)
+        self.assertTrue((self.trunk / "tools/vide").is_dir())
+
     def test_purge_with_ignored_files_only(self):
         self.put(self.beta, "tools/poste.json")
         self.graft()
@@ -157,10 +168,17 @@ class TestDeclared(DeclaredCase):
         (self.beta / "scion/tools/cfg/poste.json").unlink()
         code, _, err = run("graft", "--scion", "beta@tools::bin", cwd=self.rootstock)
         self.assertEqual(code, 0, err)
-        self.assertFalse(self.present("tools/cfg/poste.json"))
-        code, _, err = self.graft()
-        self.assertEqual(code, 0, err)
         self.assertFalse(self.present("tools/cfg"))
+        self.assertTrue(self.linked("tools/bin/tool.sh"))
+
+    def test_ignored_directory_still_leading_to_a_declared_file_stays(self):
+        self.put(self.beta, "tools/cfg/poste.json", "tools/poste.json")
+        self.graft()
+        (self.beta / "scion/tools/poste.json").unlink()
+        code, _, err = run("graft", "--scion", "beta@tools::bin", cwd=self.rootstock)
+        self.assertEqual(code, 0, err)
+        self.assertFalse(self.present("tools/poste.json"))
+        self.assertTrue(self.linked("tools/cfg/poste.json"))
 
     def test_graft_remove_takes_the_declared_links_and_their_directories(self):
         self.put(self.beta, "tools/cfg/poste.json")
