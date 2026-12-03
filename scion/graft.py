@@ -19,12 +19,15 @@ from . import gitops, mirror
 from .errors import GitError, ScionError
 from .model import (
     GRAFTED_LIST,
+    IGNORED_GRAFTED,
     PROJECTIONS,
     RAMIFICATIONS,
     SOURCES_LIST,
     GraftedEntry,
     compare,
+    has_joker,
     read_grafted,
+    read_ignored_grafted,
     read_ramifications,
     read_sources,
     select_source,
@@ -627,30 +630,41 @@ def clean(rootstock: Rootstock) -> None:
 # --------------------------------------------------------------------------
 # grafted list -> trunk
 # --------------------------------------------------------------------------
-def _walk(base: Path, ignored: frozenset[Path] | set[Path] = frozenset()):
+def _walk(base: Path, ignored: frozenset[Path] | set[Path] = frozenset(),
+          released: frozenset[Path] | set[Path] = frozenset()):
     """Yield ``("dir"|"leaf", path relative to base)`` for a scion.
 
     ``.scion/`` is skipped at every level, and a symlink committed in the
     repository is a leaf even when it points at a directory: it is copied as a
     link, never followed. A path in ``ignored`` is skipped, and so is
-    everything below it.
+    everything below it -- except the ``released`` files, which are yielded
+    with the directories leading to them, and nothing else of an ignored
+    directory.
     """
+    kept = {parent for path in released for parent in path.parents}
+    hidden: set[Path] = set()
     for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
         here = Path(dirpath)
         relative = here.relative_to(base)
+        if relative in ignored or relative.parent in hidden and relative != Path("."):
+            hidden.add(relative)
+        inside = relative in hidden
         linked = [name for name in dirnames if (here / name).is_symlink()]
         dirnames[:] = sorted(
             name for name in dirnames
-            if name != HIDDEN_DIR and name not in linked and relative / name not in ignored
+            if name != HIDDEN_DIR and name not in linked
+            and (relative / name in kept
+                 or not inside and relative / name not in ignored)
         )
         yield "dir", relative
         for name in sorted(filenames) + sorted(linked):
-            if relative / name not in ignored:
-                yield "leaf", relative / name
+            path = relative / name
+            if path in released or not inside and path not in ignored:
+                yield "leaf", path
 
 
-def _ignored(rootstock: Rootstock, entry: GraftedEntry, stem: Path) -> set[Path]:
-    """What git ignores under ``stem``, relative to it: never grafted.
+def _git_ignored(rootstock: Rootstock, stem: Path) -> set[Path]:
+    """What git ignores under ``stem``, relative to it.
 
     A scion outside git follows the same rules, those of its own ``.gitignore``
     files and of the global configuration. A scion whose work tree holds the
@@ -664,10 +678,67 @@ def _ignored(rootstock: Rootstock, entry: GraftedEntry, stem: Path) -> set[Path]
         return set()
     else:
         names = gitops.ignored(stem)
-    ignored = {Path(name.rstrip("/")) for name in names}
+    return {Path(name.rstrip("/")) for name in names}
+
+
+def _ignored(rootstock: Rootstock, entry: GraftedEntry, stem: Path) -> set[Path]:
+    """What git ignores under ``stem``, relative to it: never grafted."""
+    ignored = _git_ignored(rootstock, stem)
     for relative in sorted(ignored):
         log.debug("exclu (ignoré par git) : %s %s", entry.ref.key, relative)
     return ignored
+
+
+def _covered(relative: Path, ignored: set[Path]) -> bool:
+    return relative in ignored or any(parent in ignored for parent in relative.parents)
+
+
+def _released(entry: GraftedEntry, stem: Path, ignored: set[Path]) -> set[Path]:
+    """The ignored files the scion declares in ``.scion/.scion.ignored.grafted``.
+
+    Files and links only, found on the disk: a line naming a directory grafts
+    nothing, and so does a path through a link. A declared file git does not
+    ignore is grafted anyway, the declaration changes nothing for it. The
+    declaration is checked even when nothing is ignored.
+    """
+    declaration = stem / HIDDEN_DIR / IGNORED_GRAFTED
+    if not declaration.is_file():
+        return set()
+    released: set[Path] = set()
+    for number, text in read_ignored_grafted(declaration):
+        *directories, last = text.split("/")
+        parent = Path(*directories) if directories else Path(".")
+        base = stem / parent
+        through_link = any((stem / Path(*directories[:depth])).is_symlink()
+                           for depth in range(1, len(directories) + 1))
+        if through_link or not base.is_dir():
+            names = []
+        elif has_joker(last):
+            names = sorted(name for name in os.listdir(base) if fnmatch.fnmatchcase(name, last))
+        else:
+            names = [last] if os.path.lexists(base / last) else []
+        if not names:
+            log.debug("déclaration %s:%d : %s : aucun fichier", declaration, number, text)
+        for name in names:
+            relative = parent / name
+            path = stem / relative
+            if path.is_dir() and not path.is_symlink():
+                log.debug("déclaration %s:%d : %s : répertoire, rien n'est greffé",
+                          declaration, number, relative)
+            elif _covered(relative, ignored):
+                released.add(relative)
+    return released
+
+
+def _filtered(rootstock: Rootstock, entry: GraftedEntry, stem: Path) -> tuple[set[Path], set[Path]]:
+    """``(ignored, released)`` of a scion: what git ignores, and what it grafts all the same."""
+    ignored = _git_ignored(rootstock, stem)
+    released = _released(entry, stem, ignored)
+    for relative in sorted(ignored - released):
+        log.debug("exclu (ignoré par git) : %s %s", entry.ref.key, relative)
+    for relative in sorted(released):
+        log.debug("greffé sur déclaration (ignoré par git) : %s %s", entry.ref.key, relative)
+    return ignored, released
 
 
 def _mkdir(path: Path, created: list[Path]) -> None:
@@ -882,7 +953,7 @@ def _narrow(plan: dict[Path, list[str]], before: dict[Path, list[str] | None]) -
 
 
 def _items(rootstock: Rootstock, entry: GraftedEntry, plan: Resolution | None):
-    """``([(kind, relative, source)], ignored)`` of one scion, in grafting order."""
+    """``([(kind, relative, source)], (excluded, released))`` of one scion, in grafting order."""
     if plan is not None:
         root = rootstock.resolve(entry.local_path)
         items: list[tuple[str, Path, Path | None]] = [("dir", Path("."), None)]
@@ -895,13 +966,14 @@ def _items(rootstock: Rootstock, entry: GraftedEntry, plan: Resolution | None):
                     seen.add(directory)
                     items.append(("dir", Path(directory), None))
             items.append(("leaf", Path(path), root / plan.table[path]))
-        return items, 0
+        return items, (0, 0)
     stem = _stem(rootstock, entry)
     if not stem.is_dir():
         raise ScionError(f"scion « {entry.ref.key} » : {stem} est absent")
-    ignored = _ignored(rootstock, entry, stem)
-    return [(kind, relative, stem / relative) for kind, relative in _walk(stem, ignored)], \
-        len(ignored)
+    ignored, released = _filtered(rootstock, entry, stem)
+    return [(kind, relative, stem / relative)
+            for kind, relative in _walk(stem, ignored, released)], \
+        (len(ignored - released), len(released))
 
 
 def _check_case(rootstock: Rootstock, planned, plans, tables, partial: bool) -> None:
@@ -982,14 +1054,15 @@ def _graft_entries(rootstock: Rootstock, chosen: list[GraftedEntry], entries,
     created_links: list[Path] = []
     owners: dict[str, str] = {}
     conflicts: list[tuple[str, str, str]] = []
-    excluded = 0
+    excluded = declared = 0
     try:
         planned = [(entry, *_items(rootstock, entry, plans.get(entry.ref.key)))
                    for entry in chosen]
         if projected:
             _check_case(rootstock, planned, plans, tables, partial)
-        for entry, items, ignored in planned:
+        for entry, items, (ignored, released) in planned:
             excluded += ignored
+            declared += released
             blocked: list[Path] = []
             for kind, relative, source in items:
                 if any(_within(relative, top) for top in blocked):
@@ -1020,6 +1093,9 @@ def _graft_entries(rootstock: Rootstock, chosen: list[GraftedEntry], entries,
         raise
     if excluded:
         log.info("greffe : %d chemin(s) ignoré(s) par git, non greffé(s) (détail avec -v)", excluded)
+    if declared:
+        log.info("greffe : %d fichier(s) ignoré(s) par git greffé(s) sur déclaration "
+                 "(détail avec -v)", declared)
     return created_links
 
 
@@ -1381,4 +1457,12 @@ def _purgeable_clone(rootstock: Rootstock, entry: GraftedEntry, entries) -> Path
         raise ScionError(f"{clone} contient des modifications non commitées ; --purge refusé")
     if gitops.run(["log", "--branches", "--not", "--remotes", "--oneline"], cwd=clone).strip():
         raise ScionError(f"{clone} contient des commits absents de l'amont ; --purge refusé")
+    stem = _stem(rootstock, entry)
+    if stem.is_dir():
+        released = _released(entry, stem, _git_ignored(rootstock, stem))
+        if released:
+            names = ", ".join(str((stem / relative).relative_to(clone))
+                              for relative in sorted(released))
+            raise ScionError(f"{clone} contient des fichiers ignorés déclarés ({names}), qui "
+                             "n'existent nulle part ailleurs ; --purge refusé")
     return clone
