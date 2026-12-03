@@ -1,5 +1,31 @@
 # Journal des modifications
 
+## 0.6.4.0
+
+Évolution ; nouveau format facultatif `.scion.ignored.grafted` ; formats
+existants et commandes inchangés.
+
+### Nouveautés
+
+- **Fichiers ignorés greffés sur déclaration du scion.** Depuis 0.5.2.0, un
+  fichier ignoré par git dans un clone n'est pas greffé. Un scion peut désormais
+  déclarer, dans `scion/.scion/.scion.ignored.grafted`, des fichiers ignorés à
+  greffer quand même (par exemple un fichier de réglages propre au poste, non
+  commité) : un chemin par ligne, relatif à `scion/`, jokers `*`, `?`, `[…]`
+  dans le dernier segment seulement. Fichiers et liens seulement, jamais un
+  répertoire ; un fichier déclaré dans un répertoire ignoré est greffé seul.
+  Une ligne refusée (chemin absolu, `.`, `..`, `**`, `.scion`, segment vide,
+  joker hors du dernier segment) est une erreur : `graft` rétablit le trunk.
+  Portée : le scion qui porte le fichier ; une clé projetée n'est pas concernée.
+- **`graft-remove --purge` refuse un clone qui contient un fichier ignoré
+  déclaré**, qui n'existe nulle part ailleurs. Les autres fichiers ignorés ne
+  bloquent toujours pas la purge.
+- Journal : « N fichier(s) ignoré(s) par git greffé(s) sur déclaration » ; `-v`
+  nomme chaque fichier, et chaque ligne qui ne couvre qu'un répertoire.
+- Inchangés sans déclaration : fichiers ignorés exclus (deux clones portant le
+  même fichier ignoré ne sont pas en conflit), fichiers suivis et non suivis non
+  ignorés greffés, sources hors git, codes de retour.
+
 ## 0.6.3.4
 
 Correction ; formats de fichiers et commandes inchangés.
